@@ -7,7 +7,7 @@ import "testing"
 
 func TestMemoryDefaultsAndEnvironment(t *testing.T) {
 	cfg := Default()
-	if cfg.Memory.Enabled || cfg.Memory.SummaryMaxRunes != 6000 || cfg.Memory.ToolMaxRunes != 12000 || cfg.Memory.MaxTotalTokens != 1000000 {
+	if !cfg.Memory.Enabled || cfg.Memory.SummaryMaxRunes != 6000 || cfg.Memory.ToolMaxRunes != 12000 || cfg.Memory.MaxTotalTokens != 1000000 {
 		t.Fatal(cfg.Memory)
 	}
 		t.Setenv("SEMANTIC_MEMORY_ROOT", "/selected-memory")

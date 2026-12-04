@@ -86,9 +86,10 @@ mcp_servers: []
 #    namespace: helper
 
 # Project 自动经验。模型沿用会话 Developer 的实际模型。
-# 默认关闭；开启后会把完整 trace 正文写入 store，并按 Project 追加经验版本。
+# 默认启用：启动时创建记忆目录并注册只读记忆工具；绑定版本的 Run 会保存
+# 完整 trace 正文，终态 Workflow 会按 Project 追加经验版本。
 memory:
-  enabled: false
+  enabled: true
   root: .output/memory
   output_root: .output/memory-extractions
   summary_max_runes: 6000

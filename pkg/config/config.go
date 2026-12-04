@@ -268,7 +268,7 @@ func (d Duration) String() string {
 // 修改默认值时必须同步修改该 yaml，保证二者是唯一事实源的两个视图。
 func Default() *Config {
 	return &Config{
-		Memory: MemoryConfig{Enabled: false, Root: ".output/memory", OutputRoot: ".output/memory-extractions", SummaryMaxRunes: 6000, ToolMaxRunes: 12000, MaxTotalTokens: 1000000},
+		Memory: MemoryConfig{Enabled: true, Root: ".output/memory", OutputRoot: ".output/memory-extractions", SummaryMaxRunes: 6000, ToolMaxRunes: 12000, MaxTotalTokens: 1000000},
 		Server: ServerConfig{
 			AccessTokenTTL: Duration(24 * time.Hour),
 			HTTPAddr:       ":8080",
