@@ -70,6 +70,7 @@ var migrations = []migration{
 	{version: 32, name: "create_trace_span_io", apply: migrateV32},
 	{version: 33, name: "converge_trace_io_and_conversation_robot_reservation", apply: migrateV33},
 	{version: 34, name: "idempotent_plan_proposal_submission_per_run", apply: migrateV34},
+	{version: 35, name: "memory_runtime_storage", apply: migrateV35Memory},
 }
 
 func migrateV34(tx *sql.Tx) error {

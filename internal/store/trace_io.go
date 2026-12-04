@@ -40,12 +40,16 @@ type SpanIO struct {
 	OutputTruncated bool
 	InputSHA256     string
 	OutputSHA256    string
+	CaptureError    string
 }
 
 var (
 	redactAuthorization = regexp.MustCompile(`(?i)Authorization\s*[:=]\s*\S+(?:\s+\S+)?`)
 	redactBearerToken   = regexp.MustCompile(`(?i)\bBearer\s+[A-Za-z0-9._\-+/=]+`)
 	redactAPIKeyEq      = regexp.MustCompile(`(?i)(api[_-]?key\s*[:=]\s*)(\S+)`)
+	// JSON 结构里的密钥字段是 "api_key":"..."：键与值都带引号，上面的
+	// 纯文本规则匹配不到，因此单独匹配带引号的键值对。
+	redactCredentialPair = regexp.MustCompile(`(?i)((?:x[-_]?api[-_]?key|api[-_]?key|access[-_]?token|refresh[-_]?token|client[-_]?secret|authorization|proxy[-_]?authorization|password|passwd|secret|cookie|set[-_]?cookie)["']?\s*[:=]\s*)("(?:\\.|[^"\\])*"?|'(?:\\.|[^'\\])*'?)`)
 	redactSK            = regexp.MustCompile(`(?i)\bsk-[A-Za-z0-9]{8,}`)
 )
 
@@ -54,7 +58,8 @@ func RedactSpanIO(text string) string {
 	if text == "" {
 		return ""
 	}
-	out := redactAuthorization.ReplaceAllString(text, "Authorization: ***")
+	out := redactCredentialPair.ReplaceAllString(text, `${1}"***"`)
+	out = redactAuthorization.ReplaceAllString(out, "Authorization: ***")
 	out = redactBearerToken.ReplaceAllString(out, "Bearer ***")
 	out = redactAPIKeyEq.ReplaceAllString(out, `${1}***`)
 	out = redactSK.ReplaceAllString(out, "sk-***")
@@ -106,17 +111,18 @@ func (s *Store) UpsertSpanIO(rec SpanIO) error {
 	_, err := s.db.Exec(
 		`INSERT INTO trace_span_io (
 			span_id, input_text, output_text, input_truncated, output_truncated,
-			input_sha256, output_sha256)
-		 VALUES (?, ?, ?, ?, ?, ?, ?)
+			input_sha256, output_sha256, capture_error)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
 		 ON CONFLICT(span_id) DO UPDATE SET
 			input_text=excluded.input_text,
 			output_text=excluded.output_text,
 			input_truncated=excluded.input_truncated,
 			output_truncated=excluded.output_truncated,
 			input_sha256=excluded.input_sha256,
-			output_sha256=excluded.output_sha256`,
+			output_sha256=excluded.output_sha256,
+			capture_error=excluded.capture_error`,
 		rec.SpanID, rec.Input, rec.Output, boolToInt(rec.InputTruncated),
-		boolToInt(rec.OutputTruncated), rec.InputSHA256, rec.OutputSHA256,
+		boolToInt(rec.OutputTruncated), rec.InputSHA256, rec.OutputSHA256, rec.CaptureError,
 	)
 	if err != nil {
 		return fmt.Errorf("写入 trace 跨度 %d 输入输出失败: %w", rec.SpanID, err)
@@ -156,13 +162,13 @@ func (s *Store) GetSpanIO(traceID string, spanID int64) (SpanIO, error) {
 	var inTrunc, outTrunc int
 	err := s.db.QueryRow(
 		`SELECT i.span_id, i.input_text, i.output_text, i.input_truncated,
-		        i.output_truncated, i.input_sha256, i.output_sha256
+		        i.output_truncated, i.input_sha256, i.output_sha256, i.capture_error
 		 FROM trace_span_io i
 		 JOIN trace_spans s ON s.id = i.span_id
 		 WHERE s.trace_id = ? AND i.span_id = ?`,
 		traceID, spanID,
 	).Scan(&rec.SpanID, &rec.Input, &rec.Output, &inTrunc, &outTrunc,
-		&rec.InputSHA256, &rec.OutputSHA256)
+		&rec.InputSHA256, &rec.OutputSHA256, &rec.CaptureError)
 	if errors.Is(err, sql.ErrNoRows) {
 		return SpanIO{}, fmt.Errorf("查询链路 %q 跨度 %d 输入输出失败: %w", traceID, spanID, ErrNotFound)
 	}

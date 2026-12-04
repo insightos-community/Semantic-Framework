@@ -1,6 +1,6 @@
 module insightos.cn/semantic-framework
 
-go 1.23.0
+go 1.24.0
 
 require (
 	github.com/anthropics/anthropic-sdk-go v1.37.0

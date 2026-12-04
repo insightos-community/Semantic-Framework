@@ -17,6 +17,7 @@ package store
 
 import (
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"time"
@@ -30,6 +31,7 @@ type ContextSummary struct {
 	SessionID               string    `json:"conversation_id"`
 	TaskID                  string    `json:"task_id,omitempty"`
 	Summary                 string    `json:"summary"`
+	MemorySources           []string  `json:"memory_sources,omitempty"`
 	CoveredThroughMessageID string    `json:"covered_through_message_id"`
 	Revision                int64     `json:"revision"`
 	UpdatedAt               time.Time `json:"updated_at"`
@@ -38,37 +40,28 @@ type ContextSummary struct {
 // GetContextSummary 返回指定 Context 的最后一份有效摘要。
 func (s *Store) GetContextSummary(contextID string) (ContextSummary, error) {
 	var summary ContextSummary
+	var sources string
 	err := s.db.QueryRow(`SELECT context_id, project_id, session_id, task_id, summary,
-		covered_through_message_id, revision, updated_at
+		covered_through_message_id, revision, updated_at, memory_sources
 		FROM context_summaries WHERE context_id = ?`, contextID).Scan(
 		&summary.ContextID, &summary.ProjectID, &summary.SessionID, &summary.TaskID,
 		&summary.Summary, &summary.CoveredThroughMessageID,
-		&summary.Revision, &summary.UpdatedAt)
+		&summary.Revision, &summary.UpdatedAt, &sources)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ContextSummary{}, ErrNotFound
 	}
 	if err != nil {
 		return ContextSummary{}, fmt.Errorf("查询 Context 摘要失败: %w", err)
 	}
+	if err := json.Unmarshal([]byte(sources), &summary.MemorySources); err != nil {
+		return ContextSummary{}, fmt.Errorf("invalid summary memory sources: %w", err)
+	}
 	return summary, nil
 }
 
 // GetContextSummaryBySession 是 Leader Conversation 的便捷读取入口。
 func (s *Store) GetContextSummaryBySession(sessionID string) (ContextSummary, error) {
-	var summary ContextSummary
-	err := s.db.QueryRow(`SELECT context_id, project_id, session_id, task_id, summary,
-		covered_through_message_id, revision, updated_at
-		FROM context_summaries WHERE context_id = ?`, "leader:"+sessionID).Scan(
-		&summary.ContextID, &summary.ProjectID, &summary.SessionID, &summary.TaskID,
-		&summary.Summary, &summary.CoveredThroughMessageID,
-		&summary.Revision, &summary.UpdatedAt)
-	if errors.Is(err, sql.ErrNoRows) {
-		return ContextSummary{}, ErrNotFound
-	}
-	if err != nil {
-		return ContextSummary{}, fmt.Errorf("查询 Conversation 摘要失败: %w", err)
-	}
-	return summary, nil
+	return s.GetContextSummary("leader:" + sessionID)
 }
 
 // SaveContextSummary 使用 expectedRevision 条件保存摘要。首次保存传 0；更新
@@ -110,14 +103,18 @@ func (s *Store) SaveContextSummary(value ContextSummary, expectedRevision int64)
 			return ContextSummary{}, fmt.Errorf("检查摘要边界失败: %w", err)
 		}
 	}
+	sources, err := json.Marshal(value.MemorySources)
+	if err != nil {
+		return ContextSummary{}, err
+	}
 	now := time.Now().UTC()
 	if expectedRevision == 0 {
 		_, err = s.db.Exec(`INSERT INTO context_summaries
 			(context_id, project_id, session_id, task_id, summary,
-			 covered_through_message_id, revision, updated_at)
-			VALUES (?, ?, ?, ?, ?, ?, 1, ?)`,
+			 covered_through_message_id, revision, updated_at, memory_sources)
+			VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)`,
 			value.ContextID, value.ProjectID, value.SessionID, value.TaskID, value.Summary,
-			value.CoveredThroughMessageID, now)
+			value.CoveredThroughMessageID, now, string(sources))
 		if err != nil {
 			return ContextSummary{}, fmt.Errorf("首次保存 Context 摘要失败: %w",
 				ErrRevisionConflict)
@@ -125,9 +122,9 @@ func (s *Store) SaveContextSummary(value ContextSummary, expectedRevision int64)
 		return s.GetContextSummary(value.ContextID)
 	}
 	result, err := s.db.Exec(`UPDATE context_summaries SET summary = ?,
-		covered_through_message_id = ?, revision = revision + 1, updated_at = ?
+		covered_through_message_id = ?, revision = revision + 1, updated_at = ?, memory_sources = ?
 		WHERE context_id = ? AND project_id = ? AND session_id = ?
-		  AND revision = ?`, value.Summary, value.CoveredThroughMessageID, now,
+		  AND revision = ?`, value.Summary, value.CoveredThroughMessageID, now, string(sources),
 		value.ContextID, value.ProjectID, value.SessionID, expectedRevision)
 	if err != nil {
 		return ContextSummary{}, fmt.Errorf("更新 Context 摘要失败: %w", err)
