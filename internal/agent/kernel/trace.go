@@ -76,9 +76,10 @@ type TraceHandler struct {
 // spanState 由 OnStart 放入 context，后续 OnEnd/OnError 使用同一条记录。
 // Span 在开始时即写入数据库，子调用因而能稳定引用其数据库 ID。
 type spanState struct {
-	id        int64
-	startedAt time.Time
-	inputText string
+	id           int64
+	startedAt    time.Time
+	inputText    string
+	captureError string
 }
 
 type spanCtxKey struct{}
@@ -137,7 +138,16 @@ func (h *TraceHandler) OnStart(ctx context.Context, info *callbacks.RunInfo, inp
 		state = h.startSpan(info, parent)
 	}
 	if isChatModelSpan(info) {
-		state.inputText = encodeChatModelInput(input)
+		if h.resolveMemoryBinding() != nil {
+			body, err := encodeChatModelInputJSON(input)
+			if err != nil {
+				state.captureError = err.Error()
+				body = encodeChatModelInput(input)
+			}
+			state.inputText = body
+		} else {
+			state.inputText = encodeChatModelInput(input)
+		}
 	}
 	if isToolSpan(info) {
 		state.inputText = encodeToolInput(input)
@@ -200,7 +210,7 @@ func (h *TraceHandler) OnEnd(ctx context.Context, info *callbacks.RunInfo, outpu
 		}
 	}
 	h.completeSpan(ctx, info, attrs)
-	h.persistChatModelIO(ctx, info, encodeChatModelOutput(output))
+	h.persistChatModelIO(ctx, info, h.chatModelOutputBody(output, true))
 	h.persistToolIO(ctx, info, encodeToolOutput(output))
 	if usage != nil {
 		h.insertMetering(modelName, llm.Usage{
@@ -213,8 +223,17 @@ func (h *TraceHandler) OnEnd(ctx context.Context, info *callbacks.RunInfo, outpu
 
 func (h *TraceHandler) OnError(ctx context.Context, info *callbacks.RunInfo, err error) context.Context {
 	h.persistToolIO(ctx, info, err.Error())
+	if isChatModelSpan(info) {
+		if h.resolveMemoryBinding() != nil {
+			if state, _ := ctx.Value(spanCtxKey{}).(*spanState); state != nil {
+				state.captureError = strings.TrimSpace(state.captureError + "\n" + err.Error())
+			}
+			h.persistChatModelIO(ctx, info, h.chatModelOutputBody(nil, false))
+		} else {
+			h.persistChatModelIO(ctx, info, "")
+		}
+	}
 	h.completeSpan(ctx, info, map[string]any{"status": "failed", "error": err.Error()})
-	h.persistChatModelIO(ctx, info, "")
 	return ctx
 }
 
@@ -243,10 +262,14 @@ func (h *TraceHandler) WaitStreams() { h.streams.Wait() }
 func (h *TraceHandler) recordStream(ctx context.Context, info *callbacks.RunInfo,
 	output *schema.StreamReader[callbacks.CallbackOutput]) {
 	defer output.Close()
+	structured := h.resolveMemoryBinding() != nil
 	var usage *model.TokenUsage
 	modelName := h.model
 	chunks := 0
 	var outputText strings.Builder
+	merged := &model.CallbackOutput{}
+	var streamError error
+	var checkpointAt time.Time
 	for {
 		frame, err := output.Recv()
 		if errors.Is(err, io.EOF) {
@@ -254,6 +277,7 @@ func (h *TraceHandler) recordStream(ctx context.Context, info *callbacks.RunInfo
 		}
 		if err != nil {
 			h.logger.WithError(err).Warn("读取流式回调帧失败", "trace_id", h.traceID)
+			streamError = err
 			break
 		}
 		out := model.ConvCallbackOutput(frame)
@@ -267,17 +291,62 @@ func (h *TraceHandler) recordStream(ctx context.Context, info *callbacks.RunInfo
 		if out.TokenUsage != nil {
 			usage = out.TokenUsage
 		}
-		if text := encodeChatModelOutput(out); text != "" {
-			if outputText.Len() > 0 {
-				outputText.WriteByte('\n')
+		if !structured {
+			if text := encodeChatModelOutput(out); text != "" {
+				if outputText.Len() > 0 {
+					outputText.WriteByte('\n')
+				}
+				outputText.WriteString(text)
 			}
-			outputText.WriteString(text)
+			continue
+		}
+		if out.Config != nil {
+			merged.Config = out.Config
+		}
+		if out.TokenUsage != nil {
+			merged.TokenUsage = out.TokenUsage
+		}
+		if out.Message != nil {
+			if merged.Message == nil {
+				merged.Message = out.Message
+			} else {
+				message, mergeErr := schema.ConcatMessages([]*schema.Message{merged.Message, out.Message})
+				if mergeErr != nil {
+					streamError = mergeErr
+					break
+				}
+				merged.Message = message
+			}
+		}
+		// 周期快照限制流式正文的内存占用；终态总会在循环结束后再写一次。
+		if checkpointAt.IsZero() || time.Since(checkpointAt) >= 250*time.Millisecond {
+			body, encodeErr := encodeModelOutputJSON(merged, false)
+			if encodeErr != nil {
+				streamError = encodeErr
+				break
+			}
+			h.persistChatModelIO(ctx, info, body)
+			checkpointAt = time.Now()
 		}
 	}
 	attrs := map[string]any{"status": "completed", "stream_chunks": chunks}
+	if streamError != nil && structured {
+		attrs["status"] = "failed"
+		attrs["error"] = streamError.Error()
+		if state, _ := ctx.Value(spanCtxKey{}).(*spanState); state != nil {
+			state.captureError = strings.TrimSpace(state.captureError + "\n" + streamError.Error())
+		}
+	}
 	h.addMemoryAttributes(attrs)
 	h.completeSpan(ctx, info, attrs)
-	h.persistChatModelIO(ctx, info, outputText.String())
+	switch {
+	case structured:
+		if body, err := encodeModelOutputJSON(merged, streamError == nil); err == nil {
+			h.persistChatModelIO(ctx, info, body)
+		}
+	case outputText.Len() > 0:
+		h.persistChatModelIO(ctx, info, outputText.String())
+	}
 	if usage != nil {
 		h.insertMetering(modelName, llm.Usage{
 			PromptTokens: usage.PromptTokens, CompletionTokens: usage.CompletionTokens,
@@ -372,6 +441,23 @@ func isChatModelSpan(info *callbacks.RunInfo) bool {
 	return info != nil && info.Component == components.ComponentOfChatModel
 }
 
+// chatModelOutputBody 为绑定记忆的 Trace 生成结构化输出，其余保持纯文本。
+func (h *TraceHandler) chatModelOutputBody(output callbacks.CallbackOutput, complete bool) string {
+	if h.resolveMemoryBinding() != nil {
+		var out *model.CallbackOutput
+		if output != nil {
+			out = model.ConvCallbackOutput(output)
+		}
+		if body, err := encodeModelOutputJSON(out, complete); err == nil {
+			return body
+		}
+	}
+	if output == nil {
+		return ""
+	}
+	return encodeChatModelOutput(output)
+}
+
 func (h *TraceHandler) persistChatModelIO(ctx context.Context, info *callbacks.RunInfo, output string) {
 	if !isChatModelSpan(info) {
 		return
@@ -386,7 +472,7 @@ func (h *TraceHandler) persistChatModelIO(ctx context.Context, info *callbacks.R
 	// 只有绑定记忆版本的 Run 需要完整正文；其余 Trace 保持既有 16 KiB 预览，
 	// 避免改变公共 trace 的存储量与读取接口。
 	if h.resolveMemoryBinding() != nil {
-		if err := h.st.CaptureSpanIO(h.traceID, state.id, state.inputText, output, ""); err != nil {
+		if err := h.st.CaptureSpanIO(h.traceID, state.id, state.inputText, output, state.captureError); err != nil {
 			h.logger.WithError(err).Warn("写入模型输入输出失败", "trace_id", h.traceID, "span_id", state.id)
 		}
 		return
@@ -395,6 +481,36 @@ func (h *TraceHandler) persistChatModelIO(ctx context.Context, info *callbacks.R
 	if err := h.st.UpsertSpanIO(rec); err != nil {
 		h.logger.WithError(err).Warn("写入模型输入输出失败", "trace_id", h.traceID, "span_id", state.id)
 	}
+}
+
+func encodeModelTrace(value any) (string, error) {
+	body, err := json.Marshal(value)
+	return string(body), err
+}
+
+// encodeChatModelInputJSON 保存完整模型请求：消息、工具定义、工具选择与调用
+// 配置。它只用于绑定记忆版本的 Trace，普通 Trace 仍保存既有纯文本预览。
+func encodeChatModelInputJSON(input callbacks.CallbackInput) (string, error) {
+	in := model.ConvCallbackInput(input)
+	if in == nil {
+		return "", errors.New("model input callback is unavailable")
+	}
+	return encodeModelTrace(map[string]any{
+		"format": "model_input", "format_version": 1,
+		"messages": in.Messages, "tools": in.Tools, "tool_choice": in.ToolChoice, "config": in.Config,
+	})
+}
+
+// encodeModelOutputJSON 保存完整模型响应；complete=false 表示流被中断或读取
+// 失败，正文只是已收到的部分内容。
+func encodeModelOutputJSON(out *model.CallbackOutput, complete bool) (string, error) {
+	if out == nil {
+		out = &model.CallbackOutput{}
+	}
+	return encodeModelTrace(map[string]any{
+		"format": "model_output", "format_version": 1, "complete": complete,
+		"message": out.Message, "config": out.Config, "token_usage": out.TokenUsage,
+	})
 }
 
 func encodeChatModelInput(input callbacks.CallbackInput) string {
