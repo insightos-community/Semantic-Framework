@@ -68,6 +68,10 @@ type ExecutionScope struct {
 	// ExecutionMode 是本会话的 ask/auto/full 执行模式。
 	ExecutionMode string
 
+	// MemoryBound 表示本次 Run 已绑定 Project 记忆版本：只有此时执行层才
+	// 放行只读记忆工具。零值保持既有规划门禁行为。
+	MemoryBound bool
+
 	// HostExecutionEnabled 表示用户已在当前会话显式开启宿主执行。
 	HostExecutionEnabled bool
 
@@ -80,6 +84,11 @@ type ExecutionScope struct {
 func PlanningToolAllowed(name string) bool {
 	return strings.HasPrefix(name, "system.") || name == "artifact.get" ||
 		name == "artifact.list" || name == "map.query" || name == "interaction.ask"
+}
+
+// IsMemoryReadTool 识别只读记忆工具；执行层只在 Run 绑定记忆版本时放行。
+func IsMemoryReadTool(name string) bool {
+	return name == "memory.search" || name == "memory.read"
 }
 
 // ConversationPlanToolAllowed 比独立 Planning Run 额外允许 Proposal 的提交。

@@ -30,6 +30,7 @@ import (
 	"github.com/cloudwego/eino/callbacks"
 	"github.com/cloudwego/eino/components"
 	"github.com/cloudwego/eino/components/model"
+	toolcomp "github.com/cloudwego/eino/components/tool"
 	"github.com/cloudwego/eino/schema"
 	"github.com/google/uuid"
 
@@ -61,6 +62,10 @@ type TraceHandler struct {
 	model   string
 	price   llm.Price
 
+	// memoryBinding 是本次 Run 固定的 Project 记忆版本；nil 表示未绑定。
+	memoryBinding *store.MemoryBinding
+	bindingOnce   sync.Once
+
 	// root 在中断与 Resume 之间复用。Resume 会重新进入 Agent OnStart，但
 	// 同一 Run 只能有一个根 Span，后续进入只更新原根 Span 的结束信息。
 	mu      sync.Mutex
@@ -83,11 +88,19 @@ func NewTraceHandler(st *store.Store, logger *log.Logger, opts TraceOptions) *Tr
 	if traceID == "" {
 		traceID = uuid.NewString()
 	}
-	return &TraceHandler{
+	handler := &TraceHandler{
 		st: st, logger: logger, traceID: traceID,
 		agent: opts.Agent, role: opts.Role, purpose: opts.Purpose,
 		model: opts.Model, price: opts.Price,
 	}
+	if st != nil {
+		if run, err := st.GetRunSessionByTraceID(traceID); err == nil {
+			if binding, err := st.GetMemoryBinding(run.ID); err == nil {
+				handler.memoryBinding = &binding
+			}
+		}
+	}
+	return handler
 }
 
 func (h *TraceHandler) TraceID() string { return h.traceID }
@@ -126,11 +139,49 @@ func (h *TraceHandler) OnStart(ctx context.Context, info *callbacks.RunInfo, inp
 	if isChatModelSpan(info) {
 		state.inputText = encodeChatModelInput(input)
 	}
+	if isToolSpan(info) {
+		state.inputText = encodeToolInput(input)
+	}
 	return context.WithValue(ctx, spanCtxKey{}, state)
+}
+
+// addMemoryAttributes records the Run's fixed memory version on every span, so
+// the trace itself shows which experience was in force.
+// resolveMemoryBinding 只查询一次：handler 可能在 Run 行创建前构建，因此在
+// 首个 span 结束时再解析并缓存。nil 表示该 Trace 未绑定记忆版本。
+func (h *TraceHandler) resolveMemoryBinding() *store.MemoryBinding {
+	h.bindingOnce.Do(func() {
+		if h.memoryBinding != nil || h.st == nil {
+			return
+		}
+		run, err := h.st.GetRunSessionByTraceID(h.traceID)
+		if err != nil {
+			return
+		}
+		binding, err := h.st.GetMemoryBinding(run.ID)
+		if err != nil {
+			return
+		}
+		h.memoryBinding = &binding
+	})
+	return h.memoryBinding
+}
+
+func (h *TraceHandler) addMemoryAttributes(attrs map[string]any) {
+	binding := h.resolveMemoryBinding()
+	if binding == nil {
+		return
+	}
+	attrs["memory_version_id"] = binding.VersionID
+	attrs["memory_project_id"] = binding.ProjectID
+	if binding.Error != "" {
+		attrs["memory_binding_error"] = binding.Error
+	}
 }
 
 func (h *TraceHandler) OnEnd(ctx context.Context, info *callbacks.RunInfo, output callbacks.CallbackOutput) context.Context {
 	attrs := map[string]any{"status": "completed"}
+	h.addMemoryAttributes(attrs)
 	var usage *model.TokenUsage
 	modelName := h.model
 	if out := model.ConvCallbackOutput(output); out != nil {
@@ -150,6 +201,7 @@ func (h *TraceHandler) OnEnd(ctx context.Context, info *callbacks.RunInfo, outpu
 	}
 	h.completeSpan(ctx, info, attrs)
 	h.persistChatModelIO(ctx, info, encodeChatModelOutput(output))
+	h.persistToolIO(ctx, info, encodeToolOutput(output))
 	if usage != nil {
 		h.insertMetering(modelName, llm.Usage{
 			PromptTokens: usage.PromptTokens, CompletionTokens: usage.CompletionTokens,
@@ -160,6 +212,7 @@ func (h *TraceHandler) OnEnd(ctx context.Context, info *callbacks.RunInfo, outpu
 }
 
 func (h *TraceHandler) OnError(ctx context.Context, info *callbacks.RunInfo, err error) context.Context {
+	h.persistToolIO(ctx, info, err.Error())
 	h.completeSpan(ctx, info, map[string]any{"status": "failed", "error": err.Error()})
 	h.persistChatModelIO(ctx, info, "")
 	return ctx
@@ -221,7 +274,9 @@ func (h *TraceHandler) recordStream(ctx context.Context, info *callbacks.RunInfo
 			outputText.WriteString(text)
 		}
 	}
-	h.completeSpan(ctx, info, map[string]any{"status": "completed", "stream_chunks": chunks})
+	attrs := map[string]any{"status": "completed", "stream_chunks": chunks}
+	h.addMemoryAttributes(attrs)
+	h.completeSpan(ctx, info, attrs)
 	h.persistChatModelIO(ctx, info, outputText.String())
 	if usage != nil {
 		h.insertMetering(modelName, llm.Usage{
@@ -325,10 +380,18 @@ func (h *TraceHandler) persistChatModelIO(ctx context.Context, info *callbacks.R
 	if state == nil || state.id == 0 {
 		return
 	}
-	rec := store.PrepareSpanIO(state.id, state.inputText, output)
-	if rec.Input == "" && rec.Output == "" {
+	if state.inputText == "" && output == "" {
 		return
 	}
+	// 只有绑定记忆版本的 Run 需要完整正文；其余 Trace 保持既有 16 KiB 预览，
+	// 避免改变公共 trace 的存储量与读取接口。
+	if h.resolveMemoryBinding() != nil {
+		if err := h.st.CaptureSpanIO(h.traceID, state.id, state.inputText, output, ""); err != nil {
+			h.logger.WithError(err).Warn("写入模型输入输出失败", "trace_id", h.traceID, "span_id", state.id)
+		}
+		return
+	}
+	rec := store.PrepareSpanIO(state.id, state.inputText, output)
 	if err := h.st.UpsertSpanIO(rec); err != nil {
 		h.logger.WithError(err).Warn("写入模型输入输出失败", "trace_id", h.traceID, "span_id", state.id)
 	}
@@ -371,5 +434,81 @@ func writeChatMessage(b *strings.Builder, role string, msg *schema.Message) {
 	}
 	for _, call := range msg.ToolCalls {
 		fmt.Fprintf(b, "tool_call %s %s %s\n", call.ID, call.Function.Name, call.Function.Arguments)
+	}
+}
+
+func isToolSpan(info *callbacks.RunInfo) bool {
+	return info != nil && info.Component == components.ComponentOfTool
+}
+
+// encodeToolInput 记录工具入参；脱敏与容量边界在 Store 统一处理。
+func encodeToolInput(input callbacks.CallbackInput) string {
+	switch typed := input.(type) {
+	case string:
+		return strings.TrimSpace(typed)
+	case *toolcomp.CallbackInput:
+		if typed == nil {
+			return ""
+		}
+		return strings.TrimSpace(typed.ArgumentsInJSON)
+	case toolcomp.CallbackInput:
+		return strings.TrimSpace(typed.ArgumentsInJSON)
+	}
+	in := toolcomp.ConvCallbackInput(input)
+	if in == nil {
+		return ""
+	}
+	return strings.TrimSpace(in.ArgumentsInJSON)
+}
+
+func encodeToolOutput(output callbacks.CallbackOutput) string {
+	switch typed := output.(type) {
+	case string:
+		return typed
+	case *toolcomp.CallbackOutput:
+		if typed == nil {
+			return ""
+		}
+		return toolCallbackText(typed.Response, typed.ToolOutput)
+	case toolcomp.CallbackOutput:
+		return toolCallbackText(typed.Response, typed.ToolOutput)
+	}
+	out := toolcomp.ConvCallbackOutput(output)
+	if out == nil {
+		return ""
+	}
+	return toolCallbackText(out.Response, out.ToolOutput)
+}
+
+func toolCallbackText(response string, result *schema.ToolResult) string {
+	if response != "" {
+		return response
+	}
+	if result == nil {
+		return ""
+	}
+	parts := []string{}
+	for _, part := range result.Parts {
+		if part.Text != "" {
+			parts = append(parts, part.Text)
+		}
+	}
+	return strings.Join(parts, "\n")
+}
+
+// persistToolIO 把工具入参与返回写入 span_io，便于事后定位失败原因。
+func (h *TraceHandler) persistToolIO(ctx context.Context, info *callbacks.RunInfo, output string) {
+	if !isToolSpan(info) || h.resolveMemoryBinding() == nil {
+		return
+	}
+	state, _ := ctx.Value(spanCtxKey{}).(*spanState)
+	if state == nil || state.id == 0 {
+		return
+	}
+	if state.inputText == "" && output == "" {
+		return
+	}
+	if err := h.st.CaptureSpanIO(h.traceID, state.id, state.inputText, output, ""); err != nil {
+		h.logger.WithError(err).Warn("写入工具输入输出失败", "trace_id", h.traceID, "span_id", state.id)
 	}
 }

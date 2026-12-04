@@ -33,6 +33,9 @@ import (
 	"insightos.cn/semantic-framework/pkg/log"
 )
 
+// Message 是内核与模型适配层共用的对话消息类型。
+type Message = schema.Message
+
 // EventKind 是运行事件的类别。
 type EventKind int
 

@@ -306,6 +306,16 @@ func (s *Store) ApprovePlanProposal(id string, expectedRevision int64,
 	if err := replacePlanTx(tx, workflow, draft, now); err != nil {
 		return WorkflowView{}, err
 	}
+	// 记忆证据需要批准来源的完整提案快照；只记录批准时刻的不可变副本。
+	proposalSnapshot, err := json.Marshal(proposal)
+	if err != nil {
+		return WorkflowView{}, err
+	}
+	if _, err = tx.Exec(`INSERT INTO workflow_plan_sources
+	 (workflow_id,proposal_id,proposal_revision,proposal_json) VALUES (?,?,?,?)`,
+		workflow.ID, proposal.ID, expectedRevision, string(proposalSnapshot)); err != nil {
+		return WorkflowView{}, err
+	}
 	if _, err := tx.Exec(`UPDATE projects SET mode=?,revision=revision+1,updated_at=?
 		WHERE id=? AND is_active=1 AND archived_at IS NULL`, ProjectModeRunning, now,
 		proposal.ProjectID); err != nil {

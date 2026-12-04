@@ -383,4 +383,21 @@ func (s *Service) Shutdown() {
 			return
 		}
 	}
+	// 后台记忆任务与 Run 分开收尾：先停止接收新任务，再取消在途任务。
+	s.mu.Lock()
+	s.deliveryStopping = true
+	s.mu.Unlock()
+	if s.deliveryCancel != nil {
+		s.deliveryCancel()
+	}
+	done := make(chan struct{})
+	go func() {
+		s.deliveryWG.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		s.logger.Warn("等待后台记忆任务停止超时")
+	}
 }

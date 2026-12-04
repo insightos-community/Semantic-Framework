@@ -59,12 +59,21 @@ func WithSummaryPersistence(ctx context.Context, value SummaryPersistence) conte
 func persistentSummaryFinalizer(st *store.Store, logger *log.Logger) summarization.FinalizeFunc {
 	return func(ctx context.Context, originalMessages []*schema.Message,
 		rawSummary *schema.Message) ([]*schema.Message, error) {
+		originalMessages = withoutMemoryNavigation(originalMessages)
+		if rawSummary != nil {
+			copy := *rawSummary
+			copy.Content = memoryProvenance(originalMessages) + copy.Content
+			rawSummary = &copy
+		}
 		finalMessages, err := summarization.DefaultFinalize(ctx, originalMessages, rawSummary)
 		if err != nil {
 			return nil, err
 		}
+		if sources := confirmedMemorySources(originalMessages); len(finalMessages) > 0 && len(sources) > 0 {
+			finalMessages[len(finalMessages)-1] = WithSummaryMemorySources(finalMessages[len(finalMessages)-1], sources)
+		}
 		state, ok := ctx.Value(summaryPersistenceKey{}).(*summaryPersistenceState)
-		if !ok || state == nil || len(finalMessages) == 0 {
+		if !ok || state == nil || st == nil || len(finalMessages) == 0 {
 			return finalMessages, nil
 		}
 		last := finalMessages[len(finalMessages)-1]
@@ -81,6 +90,7 @@ func persistentSummaryFinalizer(st *store.Store, logger *log.Logger) summarizati
 		saved, saveErr := st.SaveContextSummary(store.ContextSummary{
 			ContextID: value.ContextID, ProjectID: value.ProjectID,
 			SessionID: value.SessionID, TaskID: value.TaskID, Summary: last.Content,
+			MemorySources:           confirmedMemorySources([]*schema.Message{last}),
 			CoveredThroughMessageID: value.CoveredThroughMessageID,
 		}, value.ExpectedRevision)
 		if saveErr != nil {

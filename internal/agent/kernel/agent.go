@@ -94,6 +94,10 @@ type AgentConfig struct {
 	// 取其 60%；≤0 时不启用历史压缩。
 	ContextTokens int
 
+	// BoundedContext 为短时 Agent 关闭生成式摘要，改用编码字节预算。
+	// nil 时使用 ContextTokens 的摘要路径。
+	BoundedContext *BoundedContextConfig
+
 	// Store 元数据存储：非空时 Runner 为每次 Run 动态创建 TraceHandler，
 	// 使缓存的 Agent 装配不携带任何 Run/Trace 状态。
 	Store *store.Store

@@ -135,6 +135,9 @@ type Deps struct {
 
 // sessionRuntime 只保存模型、工具和 middleware 的装配，不承担会话串行控制。
 type sessionRuntime struct {
+	// memoryEligible 表示该会话的 Run 绑定 Project 记忆版本并触发记忆处理。
+	memoryEligible bool
+
 	// runner 该会话的 kernel 运行器（middleware 栈与 trace 已挂接）。
 	runner *kernel.Runner
 
@@ -174,6 +177,15 @@ type Service struct {
 
 	// st 元数据存储。
 	st *store.Store
+
+	// memory 项目自动记忆运行时（nil 时关闭）。
+	memory *memoryRuntime
+
+	// delivery 负责后台记忆任务的取消与收尾。
+	deliveryContext  context.Context
+	deliveryCancel   context.CancelFunc
+	deliveryWG       sync.WaitGroup
+	deliveryStopping bool
 
 	// bus 事件总线。
 	bus *event.Bus
@@ -248,6 +260,7 @@ func NewService(deps Deps) *Service {
 	if buildModel == nil {
 		buildModel = kernel.NewChatModel
 	}
+	deliveryCtx, deliveryCancel := context.WithCancel(context.Background())
 	return &Service{
 		profiles:           deps.Profiles,
 		llmReg:             deps.LLM,
@@ -269,6 +282,8 @@ func NewService(deps Deps) *Service {
 		activeRuns:         make(map[string]activeRun),
 		staleSessions:      make(map[string]struct{}),
 		roster:             roster{entries: make(map[string]AgentInfo)},
+		deliveryContext:    deliveryCtx,
+		deliveryCancel:     deliveryCancel,
 	}
 }
 
@@ -454,12 +469,16 @@ func (s *Service) handleMessageWithMode(ctx context.Context, userID, sessionID, 
 
 	// 先落库，再执行：用户消息是 run 的输入，落库失败不应启动 run。
 	now := time.Now().UTC()
-	userMeta, _ := json.Marshal(map[string]any{"attachments": attachmentViews, "target_agent_id": recipient.ID})
+	runID := store.NewRunSessionID()
+	userMetadata := map[string]any{"attachments": attachmentViews, "target_agent_id": recipient.ID}
+	if s.memory != nil {
+		userMetadata["delivery_run_id"] = runID
+	}
+	userMeta, _ := json.Marshal(userMetadata)
 	artifactRefs := make([]string, 0, len(attachmentViews))
 	for _, attachment := range attachmentViews {
 		artifactRefs = append(artifactRefs, attachment.ID)
 	}
-	runID := store.NewRunSessionID()
 	traceID := kernel.NewTraceID()
 	run := store.RunSession{
 		ID: runID, ProjectID: project.ID, ChatSessionID: sess.ID,
@@ -522,6 +541,7 @@ func (s *Service) handleMessageWithMode(ctx context.Context, userID, sessionID, 
 		ExecutionMode:        executionPolicy.Mode,
 		HostExecutionEnabled: executionPolicy.HostExecutionEnabled,
 		HostExecutionAllowed: s.hostExecutionAllowed(),
+		MemoryBound:          s.memory != nil && rt.memoryEligible,
 	})
 	runDone := make(chan struct{})
 	s.mu.Lock()
@@ -878,6 +898,9 @@ func (s *Service) buildConversationAgentRuntime(ctx context.Context, sessionID, 
 	// the effort actually applied to this model, without mutating the shared
 	// Profile or the cached baseline when the caller requests a one-run override.
 	actualProfile := *prof
+	if s.memory != nil {
+		addMemoryTools(&actualProfile)
+	}
 	actualProfile.ReasoningEffort = snapshot.ReasoningEffort
 	if len(effortOverride) > 0 && effortOverride[0] != "" && effortOverride[0] != "inherit" {
 		actualProfile.ReasoningEffort = effortOverride[0]
@@ -960,6 +983,7 @@ func (s *Service) buildConversationAgentRuntime(ctx context.Context, sessionID, 
 	}
 
 	rt := &sessionRuntime{
+		memoryEligible:  true,
 		runner:          runner,
 		profile:         prof,
 		supportsVision:  hasCapability(entry.Capabilities, "image"),
@@ -976,6 +1000,12 @@ func (s *Service) buildConversationAgentRuntime(ctx context.Context, sessionID, 
 // 断点 ID = run ID（断点随 run_sessions 存）。
 func (s *Service) run(ctx context.Context, rt *sessionRuntime, run store.RunSession,
 	history []*schema.Message, latestMessage *schema.Message) error {
+	if rt.memoryEligible {
+		ctx = s.memoryRunContext(ctx, run)
+		if s.memory != nil {
+			s.TryStartMemoryPipeline(run.ProjectID)
+		}
+	}
 	sessionID, runID, traceID := run.ChatSessionID, run.ID, run.TraceID
 	ref := eventContextFromRun(run)
 	effort := rt.profile.ReasoningEffort
