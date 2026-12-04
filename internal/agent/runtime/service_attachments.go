@@ -22,6 +22,7 @@ import (
 	"strings"
 
 	"github.com/cloudwego/eino/schema"
+	"insightos.cn/semantic-framework/internal/agent/kernel"
 
 	"insightos.cn/semantic-framework/internal/store"
 )
@@ -75,13 +76,30 @@ func (s *Service) loadContextHistory(sessionID string, includeImageContent bool,
 	if content := strings.TrimSpace(summary.Summary); content != "" {
 		// Eino DefaultFinalize 产出的摘要本身是 User 消息；保持相同角色，
 		// 下一次触发压缩时可以在已有摘要基础上继续累积。
-		history = append(history, schema.UserMessage(content))
+		message := schema.UserMessage(content)
+		// 已落库的来源属于历史事实：即使当前关闭记忆也照常回放，便于关闭后
+		// 继续按原有来源追踪；没有来源时不改变既有消息。
+		if len(summary.MemorySources) > 0 {
+			message.Extra = map[string]any{"context_summary": true}
+			message = kernel.WithSummaryMemorySources(message, summary.MemorySources)
+		}
+		history = append(history, message)
 	}
 	for _, rec := range records {
 		if rec.Message == nil {
 			return loadedContext{}, fmt.Errorf("会话 %q 的消息 %q 缺少 schema.Message", sessionID, rec.ID)
 		}
 		message := *rec.Message
+		if s.memory != nil {
+			extra := make(map[string]any, len(message.Extra)+3)
+			for key, value := range message.Extra {
+				extra[key] = value
+			}
+			extra["source_message_id"] = rec.ID
+			extra["source_agent_id"] = rec.AgentID
+			extra["source_run_id"] = rec.RunID
+			message.Extra = extra
+		}
 		switch message.Role {
 		case schema.Assistant:
 			if strings.TrimSpace(message.Content) == "" && len(message.ToolCalls) == 0 {

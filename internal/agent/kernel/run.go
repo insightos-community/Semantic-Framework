@@ -33,6 +33,9 @@ import (
 	"insightos.cn/semantic-framework/pkg/log"
 )
 
+// Message 是内核与模型适配层共用的对话消息类型。
+type Message = schema.Message
+
 // EventKind 是运行事件的类别。
 type EventKind int
 
@@ -155,7 +158,7 @@ func newRunnerTraceConfig(cfg AgentConfig) *runnerTraceConfig {
 	}
 	return &runnerTraceConfig{store: cfg.Store, logger: cfg.Logger, options: TraceOptions{
 		Agent: agentName(cfg.Name), Role: cfg.Role, Purpose: cfg.Purpose,
-		Model: cfg.ModelName, Price: cfg.Price,
+		Model: cfg.ModelName, Price: cfg.Price, FullBody: cfg.TraceFullBody,
 	}}
 }
 

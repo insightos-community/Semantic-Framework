@@ -80,6 +80,10 @@ func newAgentRuntime(cfg *config.Config, logger *log.Logger,
 		AllowHostExecution: cfg.Execution.AllowHost,
 	})
 
+	if err := svc.ConfigureMemory(cfg.Memory); err != nil {
+		return nil, fmt.Errorf("装配自动记忆失败: %w", err)
+	}
+
 	// Team 组建（启动序列内）：teams_dir 缺失或为空时按单 Leader 模式运行。
 	teams, err := team.LoadTeams(cfg.Agents.TeamsDir)
 	if err != nil {

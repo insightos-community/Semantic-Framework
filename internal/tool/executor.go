@@ -149,8 +149,9 @@ func (e *Executor) Execute(ctx context.Context, calls []Call) []Result {
 func (e *Executor) ExecuteOne(ctx context.Context, name, argsJSON string) (string, error) {
 	if scope, ok := ExecutionScopeFromContext(ctx); ok &&
 		(scope.RunKind == "task_planning" &&
-			!PlanningToolAllowed(name) || scope.InteractionMode == "plan" &&
-			!ConversationPlanToolAllowed(name)) {
+			!PlanningToolAllowed(name) && !(scope.MemoryBound && IsMemoryReadTool(name)) ||
+			scope.InteractionMode == "plan" &&
+				!ConversationPlanToolAllowed(name) && !(scope.MemoryBound && IsMemoryReadTool(name))) {
 		e.logger.Warn("只读规划工具调用被执行层拒绝", "tool", name,
 			"run_kind", scope.RunKind, "interaction_mode", scope.InteractionMode)
 		return ErrorResult(CodeToolError,

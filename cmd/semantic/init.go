@@ -237,6 +237,10 @@ func installRuntime(target string, force bool) (created bool, skipped int, err e
 		return false, skipped, fmt.Errorf("内置配置模板无效: %w", err)
 	}
 	cfg.Store.SQLitePath = filepath.Join(dataDir, "semantic.db")
+	// 记忆文件跟随安装根目录，与执行时的当前工作目录无关；目录在启用记忆
+	// 时由 ConfigureMemory 创建。
+	cfg.Memory.Root = filepath.Join(dataDir, "memory")
+	cfg.Memory.OutputRoot = filepath.Join(dataDir, "memory-extractions")
 	cfg.Agents.ProfilesDir = filepath.Join(configDir, "agents")
 	cfg.Agents.TeamsDir = filepath.Join(configDir, "agents", "teams")
 	cfg.Simulation.RuntimesDir = runtimeDir

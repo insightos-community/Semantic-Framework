@@ -38,6 +38,9 @@ func (s *Service) ResumeWorkflowTerminal(ctx context.Context, view store.Workflo
 		view.Workflow.Status != store.WorkflowStatusStopped {
 		return store.ErrInvalidState
 	}
+	if s.memory != nil {
+		s.TryStartMemoryPipeline(view.Workflow.ProjectID)
+	}
 	if _, err := s.st.GetWorkflowSummaryRun(view.Workflow.ID); err == nil {
 		return nil
 	} else if !errors.Is(err, store.ErrNotFound) {

@@ -169,3 +169,24 @@ func retryableHTTPStatus(status int) bool {
 	return status >= 500 && status <= 599 &&
 		status != http.StatusNotImplemented && status != http.StatusHTTPVersionNotSupported
 }
+
+// ModelRetryInfo 返回服务端等待时间与是否需要修正配置后再重试。记忆流水线
+// 只消费这两个普通状态，Provider 错误类型仍留在内核内。本基线没有安装
+// Retry-After 传输层，等待时间恒为零，重试节奏与既有行为一致。
+func ModelRetryInfo(err error) (retryAt time.Time, paused bool) {
+	status, _ := modelErrorStatus(err)
+	paused = status >= 400 && status < 500 && status != http.StatusRequestTimeout && status != http.StatusTooManyRequests
+	return time.Time{}, paused
+}
+
+func modelErrorStatus(err error) (int, bool) {
+	var apiErr *modelopenai.APIError
+	if errors.As(err, &apiErr) {
+		return apiErr.HTTPStatusCode, true
+	}
+	var anthropicErr *anthropic.Error
+	if errors.As(err, &anthropicErr) {
+		return anthropicErr.StatusCode, true
+	}
+	return 0, false
+}
