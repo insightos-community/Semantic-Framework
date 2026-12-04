@@ -84,3 +84,12 @@ mcp_servers: []
 #    env: ["HELPER_TOKEN=xxx"]    # 追加到子进程环境；密钥建议走 .env 注入
 #    enabled: false
 #    namespace: helper
+
+# Project 自动经验。模型沿用会话 Developer 的实际模型。
+memory:
+  enabled: true
+  root: .output/memory
+  output_root: .output/memory-extractions
+  summary_max_runes: 6000
+  tool_max_runes: 12000
+  max_total_tokens: 1000000

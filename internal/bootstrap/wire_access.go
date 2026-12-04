@@ -202,6 +202,9 @@ func WireWithOptions(cfg *config.Config, logger *log.Logger, opts Options) (*App
 	if err := interactionSvc.RecoverAnsweredInteractions(context.Background()); err != nil {
 		logger.WithError(err).Warn("部分 Interaction 等待用户显式恢复")
 	}
+	if err := agentRT.RecoverMemory(); err != nil {
+		logger.WithError(err).Warn("启动时唤醒自动记忆失败")
+	}
 	chatGateway := ws.NewChatGateway(hub, authSvc, agentRT, interactionSvc, agg, logger)
 	studioGateway := ws.NewStudioGateway(hub, authSvc, agentRT,
 		interactionSvc, agg, st, logger)

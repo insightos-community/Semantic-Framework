@@ -278,6 +278,25 @@ func (r *Registry) APIKey(name string) string {
 	return key
 }
 
+// APIKeyForExpectedProvider 在返回密钥前核对该端点仍是同一地址与输出上限，
+// 避免热重载把旧来源和新配置的密钥配在一起。false 表示调用方应重新解析。
+func (r *Registry) APIKeyForExpectedProvider(expected Provider) (string, bool) {
+	r.mu.Lock()
+	current, ok := r.providers[expected.Name]
+	r.mu.Unlock()
+	if !ok || current.Service != expected.Service || current.Component != expected.Component ||
+		current.BaseURL != expected.BaseURL || current.Model != expected.Model {
+		return "", false
+	}
+	currentOutput, currentSet := current.Options["max_tokens"]
+	expectedOutput, expectedSet := expected.Options["max_tokens"]
+	if currentSet != expectedSet || fmt.Sprint(currentOutput) != fmt.Sprint(expectedOutput) {
+		return "", false
+	}
+	key, _ := r.apiKey(expected.Name)
+	return key, true
+}
+
 // APIKeySource 返回端点密钥的解析来源（env/store/none），供审计与测试断言。
 func (r *Registry) APIKeySource(name string) KeySource {
 	_, source := r.apiKey(name)

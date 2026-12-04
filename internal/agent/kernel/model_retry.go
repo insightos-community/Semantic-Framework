@@ -18,8 +18,11 @@ package kernel
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
+	"strings"
+	"sync"
 	"time"
 
 	"github.com/anthropics/anthropic-sdk-go"
@@ -77,8 +80,11 @@ func (m *safeRetryModel) Generate(ctx context.Context, input []*schema.Message,
 	if err == nil || !isRetryableModelError(ctx, err) {
 		return message, err
 	}
-	if err := waitModelRetry(ctx); err != nil {
-		return nil, err
+	if waitErr := waitModelRetry(ctx, err); waitErr != nil {
+		if !ModelRetryAt(err).IsZero() {
+			return nil, errors.Join(waitErr, err)
+		}
+		return nil, waitErr
 	}
 	return m.inner.Generate(ctx, input, opts...)
 }
@@ -95,8 +101,11 @@ func (m *safeRetryModel) Stream(ctx context.Context, input []*schema.Message,
 	if err == nil || !isRetryableModelError(ctx, err) {
 		return reader, err
 	}
-	if err := waitModelRetry(ctx); err != nil {
-		return nil, err
+	if waitErr := waitModelRetry(ctx, err); waitErr != nil {
+		if !ModelRetryAt(err).IsZero() {
+			return nil, errors.Join(waitErr, err)
+		}
+		return nil, waitErr
 	}
 	return m.inner.Stream(ctx, input, opts...)
 }
@@ -127,8 +136,12 @@ func validModelHistory(input []*schema.Message) []*schema.Message {
 }
 
 // waitModelRetry 提供很短的退避，并让用户停止或请求超时可以立即终止等待。
-func waitModelRetry(ctx context.Context) error {
-	timer := time.NewTimer(modelRetryDelay)
+func waitModelRetry(ctx context.Context, err error) error {
+	delay := modelRetryDelay
+	if until := time.Until(ModelRetryAt(err)); until > delay {
+		delay = until
+	}
+	timer := time.NewTimer(delay)
 	defer timer.Stop()
 	select {
 	case <-ctx.Done():
@@ -147,17 +160,32 @@ func isRetryableModelError(ctx context.Context, err error) bool {
 		return false
 	}
 
-	var apiErr *modelopenai.APIError
-	if errors.As(err, &apiErr) {
-		return retryableHTTPStatus(apiErr.HTTPStatusCode)
-	}
-	var anthropicErr *anthropic.Error
-	if errors.As(err, &anthropicErr) {
-		return retryableHTTPStatus(anthropicErr.StatusCode)
+	if status, known := modelErrorStatus(err); known {
+		return retryableHTTPStatus(status)
 	}
 
 	var netErr net.Error
 	return errors.As(err, &netErr) && netErr.Timeout()
+}
+
+// ModelRetryInfo 返回服务端等待时间及是否需要修正配置后再重试。
+// Provider 错误类型留在内核中，后台任务只消费普通的时间与暂停状态。
+func ModelRetryInfo(err error) (retryAt time.Time, paused bool) {
+	status, _ := modelErrorStatus(err)
+	paused = status >= 400 && status < 500 && status != http.StatusRequestTimeout && status != http.StatusTooManyRequests
+	return ModelRetryAt(err), paused
+}
+
+func modelErrorStatus(err error) (int, bool) {
+	var apiErr *modelopenai.APIError
+	if errors.As(err, &apiErr) {
+		return apiErr.HTTPStatusCode, true
+	}
+	var anthropicErr *anthropic.Error
+	if errors.As(err, &anthropicErr) {
+		return anthropicErr.StatusCode, true
+	}
+	return 0, false
 }
 
 // retryableHTTPStatus 只接纳请求超时、限流和明确可恢复的服务端错误。
@@ -168,4 +196,96 @@ func retryableHTTPStatus(status int) bool {
 	}
 	return status >= 500 && status <= 599 &&
 		status != http.StatusNotImplemented && status != http.StatusHTTPVersionNotSupported
+}
+
+type modelRetryHintKey struct{}
+type modelRetryHint struct {
+	mu sync.Mutex
+	at time.Time
+}
+
+func (h *modelRetryHint) get() time.Time { h.mu.Lock(); defer h.mu.Unlock(); return h.at }
+
+func parseModelRetryAfter(value string, now time.Time) time.Time {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return time.Time{}
+	}
+	if delay, err := time.ParseDuration(value + "s"); err == nil && delay >= 0 {
+		return now.Add(delay)
+	}
+	at, err := http.ParseTime(value)
+	if err != nil {
+		return time.Time{}
+	}
+	return at
+}
+
+type modelRetryTransport struct{ base http.RoundTripper }
+
+func (t modelRetryTransport) RoundTrip(request *http.Request) (*http.Response, error) {
+	response, err := t.base.RoundTrip(request)
+	if response != nil && (response.StatusCode == 429 || response.StatusCode >= 500) {
+		if hint, ok := request.Context().Value(modelRetryHintKey{}).(*modelRetryHint); ok {
+			at := parseModelRetryAfter(response.Header.Get("Retry-After"), time.Now())
+			hint.mu.Lock()
+			if at.After(hint.at) {
+				hint.at = at
+			}
+			hint.mu.Unlock()
+		}
+	}
+	return response, err
+}
+
+type modelRetryAfterError struct {
+	cause error
+	at    time.Time
+}
+
+func (e *modelRetryAfterError) Error() string {
+	return fmt.Sprintf("%v (retry_after_at=%s)", e.cause, e.at.UTC().Format(time.RFC3339Nano))
+}
+func (e *modelRetryAfterError) Unwrap() error { return e.cause }
+
+// ModelRetryAt preserves a provider's waiting requirement across adapters and
+// cancellation, so immediate retries and deferred memory retries share it.
+func ModelRetryAt(err error) time.Time {
+	var hint *modelRetryAfterError
+	if errors.As(err, &hint) {
+		return hint.at
+	}
+	var apiError *anthropic.Error
+	if errors.As(err, &apiError) && apiError.Response != nil {
+		return parseModelRetryAfter(apiError.Response.Header.Get("Retry-After"), time.Now())
+	}
+	return time.Time{}
+}
+
+type retryHintModel struct{ inner model.BaseChatModel }
+
+func (m *retryHintModel) GetType() string {
+	if typed, ok := m.inner.(components.Typer); ok {
+		return typed.GetType()
+	}
+	return "unknown"
+}
+func (m *retryHintModel) IsCallbacksEnabled() bool { return components.IsCallbacksEnabled(m.inner) }
+func retryHintError(err error, hint *modelRetryHint) error {
+	if err != nil {
+		if at := hint.get(); !at.IsZero() {
+			return &modelRetryAfterError{cause: err, at: at}
+		}
+	}
+	return err
+}
+func (m *retryHintModel) Generate(ctx context.Context, input []*schema.Message, options ...model.Option) (*schema.Message, error) {
+	hint := &modelRetryHint{}
+	message, err := m.inner.Generate(context.WithValue(ctx, modelRetryHintKey{}, hint), input, options...)
+	return message, retryHintError(err, hint)
+}
+func (m *retryHintModel) Stream(ctx context.Context, input []*schema.Message, options ...model.Option) (*schema.StreamReader[*schema.Message], error) {
+	hint := &modelRetryHint{}
+	reader, err := m.inner.Stream(context.WithValue(ctx, modelRetryHintKey{}, hint), input, options...)
+	return reader, retryHintError(err, hint)
 }

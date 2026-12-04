@@ -171,6 +171,17 @@ func (s *Service) ListSessionAgentTools(ctx context.Context, userID, sessionID,
 }
 
 // profileForAgent 解析实例 ID 对应的角色 Profile，规则与会话模型控制面一致。
+// profileForSessionAgent 解析会话所属项目下的 Agent Profile。本基线没有项目
+// 角色定义，Session 只用于确认存在性，Profile 仍按全局 Agent ID 解析。
+func (s *Service) profileForSessionAgent(sessionID, agentID string) (*profile.Profile, error) {
+	if sessionID != "" {
+		if _, err := s.st.GetChatSession(sessionID); err != nil {
+			return nil, err
+		}
+	}
+	return s.profileForAgent(agentID)
+}
+
 func (s *Service) profileForAgent(agentID string) (*profile.Profile, error) {
 	role := agentID
 	if strings.HasPrefix(agentID, "robot:") && strings.TrimSpace(strings.TrimPrefix(agentID, "robot:")) != "" {

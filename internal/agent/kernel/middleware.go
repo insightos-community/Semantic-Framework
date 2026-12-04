@@ -106,18 +106,20 @@ func buildMiddlewareStack(ctx context.Context, cfg AgentConfig) ([]adk.ChatModel
 	// 6. run policy：先执行运行目的相关的硬门禁。与 safety 不同，它也覆盖
 	// Filesystem Middleware 注入的工具，Planning Run 因此能在执行点再次
 	// 拒绝任何未列入只读清单的调用。
+	nameMap := make(map[string]string, len(cfg.Tools)+len(cfg.DynamicTools))
+	for _, t := range cfg.Tools {
+		if a, ok := t.(toolNamed); ok {
+			nameMap[SafeToolName(a.fullName())] = a.fullName()
+			nameMap[a.fullName()] = a.fullName()
+		}
+	}
+	for _, t := range cfg.DynamicTools {
+		if a, ok := t.(toolNamed); ok {
+			nameMap[SafeToolName(a.fullName())] = a.fullName()
+			nameMap[a.fullName()] = a.fullName()
+		}
+	}
 	if cfg.ToolPolicy != nil {
-		nameMap := make(map[string]string, len(cfg.Tools)+len(cfg.DynamicTools))
-		for _, t := range cfg.Tools {
-			if a, ok := t.(toolNamed); ok {
-				nameMap[SafeToolName(a.fullName())] = a.fullName()
-			}
-		}
-		for _, t := range cfg.DynamicTools {
-			if a, ok := t.(toolNamed); ok {
-				nameMap[SafeToolName(a.fullName())] = a.fullName()
-			}
-		}
 		stack = append(stack, &toolPolicyMiddleware{guard: cfg.ToolPolicy, nameMap: nameMap})
 	}
 
@@ -129,17 +131,6 @@ func buildMiddlewareStack(ctx context.Context, cfg AgentConfig) ([]adk.ChatModel
 		// 映射覆盖 Tools 与 DynamicTools：检索后才出现的动态工具调用
 		// 同样经门禁，需要同样的原名还原；内置与 MCP 适配器都实现
 		// toolNamed，映射对两类工具同源生效。
-		nameMap := make(map[string]string, len(cfg.Tools)+len(cfg.DynamicTools))
-		for _, t := range cfg.Tools {
-			if a, ok := t.(toolNamed); ok {
-				nameMap[SafeToolName(a.fullName())] = a.fullName()
-			}
-		}
-		for _, t := range cfg.DynamicTools {
-			if a, ok := t.(toolNamed); ok {
-				nameMap[SafeToolName(a.fullName())] = a.fullName()
-			}
-		}
 		// 豁免集：middleware 注入的框架内部工具（skill 加载工具——只读技能
 		// 正文；tool_search 元工具——只读工具目录——均无注册表契约，L2/L4
 		// 无判定依据）；未登记的未知工具仍按 UNKNOWN_TOOL 拒绝（装配缺漏
@@ -162,9 +153,11 @@ func buildMiddlewareStack(ctx context.Context, cfg AgentConfig) ([]adk.ChatModel
 		stack = append(stack, &safetyMiddleware{guard: cfg.Safety, nameMap: nameMap, exempt: exempt})
 	}
 
+	stack = append(stack, &memoryStripMiddleware{nameMap: nameMap})
+
 	// 7. summarization：历史 token 超过预算 60% 时用当前模型压缩旧历史。
 	// ContextTokens <= 0 表示未配置预算，不启用压缩（防御性分支，profile 默认值保证 > 0）。
-	if cfg.ContextTokens > 0 {
+	if cfg.ContextTokens > 0 && cfg.BoundedContext == nil {
 		threshold := cfg.ContextTokens * 6 / 10
 		summaryConfig := &summarization.Config{
 			Model:   cfg.Model,
@@ -206,7 +199,13 @@ func buildMiddlewareStack(ctx context.Context, cfg AgentConfig) ([]adk.ChatModel
 	}
 
 	// 系统提示只有一个注入入口：直接使用 Profile 已加载的 AGENT.md 正文。
-	stack = append(stack, newContextMiddleware(cfg.Instruction, cfg.SafetyDoc))
+	stack = append(stack, newContextMiddleware(cfg.Instruction, cfg.SafetyDoc), &memoryNavigationMiddleware{})
+	if cfg.BoundedContext != nil {
+		if cfg.BoundedContext.MaxInputBytes <= 0 {
+			return nil, fmt.Errorf("有界上下文必须设置正数输入上限")
+		}
+		stack = append(stack, &boundedContextMiddleware{config: *cfg.BoundedContext})
+	}
 	return stack, nil
 }
 
@@ -307,12 +306,16 @@ func newContextMiddleware(instruction, safetyDoc string) *contextMiddleware {
 // 同一 Run 后续模型轮次会复用 state，内容判定保证不会重复注入。
 func (m *contextMiddleware) BeforeModelRewriteState(ctx context.Context, state *adk.ChatModelAgentState,
 	_ *adk.ModelContext) (context.Context, *adk.ChatModelAgentState, error) {
-	if m.systemPrompt == "" || (len(state.Messages) > 0 && state.Messages[0] != nil &&
-		state.Messages[0].Role == schema.System && state.Messages[0].Content == m.systemPrompt) {
+	prompt := m.systemPrompt
+	if _, ok := ctx.Value(memoryContextKey{}).(memoryContext); ok {
+		prompt += memoryReadingRules
+	}
+	if prompt == "" || (len(state.Messages) > 0 && state.Messages[0] != nil &&
+		state.Messages[0].Role == schema.System && state.Messages[0].Content == prompt) {
 		return ctx, state, nil
 	}
 	messages := make([]*schema.Message, 0, len(state.Messages)+1)
-	messages = append(messages, schema.SystemMessage(m.systemPrompt))
+	messages = append(messages, schema.SystemMessage(prompt))
 	messages = append(messages, state.Messages...)
 	next := *state
 	next.Messages = messages

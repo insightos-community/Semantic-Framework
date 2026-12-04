@@ -27,6 +27,9 @@ import (
 
 // Config 是 semantic-server 的根配置，只建模当前已有消费方的配置段。
 type Config struct {
+	// Memory 项目自动记忆配置。
+	Memory MemoryConfig `yaml:"memory"`
+
 	// Server HTTP 服务配置。
 	Server ServerConfig `yaml:"server"`
 
@@ -141,6 +144,20 @@ type AgentsConfig struct {
 }
 
 // ServerConfig 定义 HTTP 服务的监听与超时配置。
+type MemoryConfig struct {
+	// MaxTotalTokens bounds one fixed-input stage, including retries. Zero uses
+	// the default; a manual retry may explicitly grant another budget window.
+	MaxTotalTokens int `yaml:"max_total_tokens,omitempty"`
+	// Zero inherits the Developer endpoint's output limit.
+	ExtractionMaxTokens    int    `yaml:"extraction_max_tokens,omitempty"`
+	ConsolidationMaxTokens int    `yaml:"consolidation_max_tokens,omitempty"`
+	Enabled                bool   `yaml:"enabled"`
+	Root                   string `yaml:"root"`
+	OutputRoot             string `yaml:"output_root"`
+	SummaryMaxRunes        int    `yaml:"summary_max_runes"`
+	ToolMaxRunes           int    `yaml:"tool_max_runes"`
+}
+
 type ServerConfig struct {
 	// AccessTokenTTL 用户登录令牌有效期；零值采用认证服务默认值。
 	AccessTokenTTL Duration `yaml:"access_token_ttl"`
@@ -251,6 +268,7 @@ func (d Duration) String() string {
 // 修改默认值时必须同步修改该 yaml，保证二者是唯一事实源的两个视图。
 func Default() *Config {
 	return &Config{
+		Memory: MemoryConfig{Enabled: true, Root: ".output/memory", OutputRoot: ".output/memory-extractions", SummaryMaxRunes: 6000, ToolMaxRunes: 12000, MaxTotalTokens: 1000000},
 		Server: ServerConfig{
 			AccessTokenTTL: Duration(24 * time.Hour),
 			HTTPAddr:       ":8080",
@@ -340,6 +358,35 @@ func Load(path string) (*Config, error) {
 // 例如 SEMANTIC_SERVER_HTTP_ADDR 覆盖 server.http_addr。
 // 时长类环境变量值非法时直接报错，避免静默使用非预期配置启动服务。
 func applyEnv(cfg *Config) error {
+	if v, ok := os.LookupEnv("SEMANTIC_MEMORY_ROOT"); ok {
+		cfg.Memory.Root = v
+	}
+	if v, ok := os.LookupEnv("SEMANTIC_MEMORY_OUTPUT_ROOT"); ok {
+		cfg.Memory.OutputRoot = v
+	}
+	if v, ok := os.LookupEnv("SEMANTIC_MEMORY_ENABLED"); ok {
+		enabled, err := strconv.ParseBool(v)
+		if err != nil {
+			return fmt.Errorf("SEMANTIC_MEMORY_ENABLED: %w", err)
+		}
+		cfg.Memory.Enabled = enabled
+	}
+	for _, field := range []struct {
+		name   string
+		target *int
+	}{
+		{"SEMANTIC_MEMORY_SUMMARY_MAX_RUNES", &cfg.Memory.SummaryMaxRunes},
+		{"SEMANTIC_MEMORY_TOOL_MAX_RUNES", &cfg.Memory.ToolMaxRunes},
+		{"SEMANTIC_MEMORY_MAX_TOTAL_TOKENS", &cfg.Memory.MaxTotalTokens},
+	} {
+		if value, ok := os.LookupEnv(field.name); ok {
+			limit, err := strconv.Atoi(value)
+			if err != nil || limit <= 0 {
+				return fmt.Errorf("%s must be a positive integer", field.name)
+			}
+			*field.target = limit
+		}
+	}
 	if v, ok := os.LookupEnv("SEMANTIC_SERVER_ACCESS_TOKEN_TTL"); ok {
 		d, err := time.ParseDuration(v)
 		if err != nil || d <= 0 {

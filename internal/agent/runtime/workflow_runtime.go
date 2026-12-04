@@ -47,10 +47,16 @@ const planningSkillTool = "skill"
 
 // planningToolPolicy 是 Planning Run 的执行点硬门禁。Profile 负责缩小模型
 // 可见工具，本策略再覆盖内置、MCP 和 Filesystem 工具，未知名称一律拒绝。
+// isMemoryRead 识别只读记忆工具；只有本次 Run 绑定了记忆导航时才放行。
+func isMemoryRead(name string) bool { return name == "memory.search" || name == "memory.read" }
+
 type planningToolPolicy struct{}
 
 func (planningToolPolicy) WrapToolCall(ctx context.Context, meta kernel.ToolCallMeta,
 	argsJSON string, next kernel.ToolCallEndpoint) (string, error) {
+	if isMemoryRead(meta.Name) {
+		return next(ctx, argsJSON)
+	}
 	// Task Planning 不自动注入整张地图，但允许 Agent 在确有需要时查询当前
 	// 语义事实或询问用户。文件和 Artifact 探索仍然关闭，避免把历史材料误当成
 	// 当前场景；Robot 物理工具则只属于后续 Task Execution Run。
@@ -82,6 +88,9 @@ type taskDecisionToolPolicy struct {
 
 func (p taskDecisionToolPolicy) WrapToolCall(ctx context.Context, meta kernel.ToolCallMeta,
 	argsJSON string, next kernel.ToolCallEndpoint) (string, error) {
+	if isMemoryRead(meta.Name) {
+		return next(ctx, argsJSON)
+	}
 	if _, ok := p.allowed[meta.Name]; !ok {
 		return tool.ErrorResult(tool.CodeToolError,
 			fmt.Sprintf("当前 Task 决策 Run 不允许调用工具 %q", meta.Name), false), nil
@@ -1217,6 +1226,10 @@ Plan Mode 的 Leader 本来就不会注入 robot.get、robot.run、robot.stop；
 			return nil, err
 		}
 	}
+	eligible := memoryEligiblePurpose(runtimePurpose)
+	if eligible && s.memory != nil {
+		addMemoryTools(&derived)
+	}
 	tools, dynamic, safety, err := s.buildSessionToolchain(sessionID, &derived, agentID, subDefs...)
 	if err != nil {
 		return nil, err
@@ -1305,7 +1318,7 @@ Plan Mode 的 Leader 本来就不会注入 robot.get、robot.run、robot.stop；
 	if err != nil {
 		return nil, err
 	}
-	return &sessionRuntime{runner: runner, profile: &derived, contractCorrections: corrections,
+	return &sessionRuntime{memoryEligible: eligible, runner: runner, profile: &derived, contractCorrections: corrections,
 		supportsVision: hasCapability(entry.Capabilities, "image"), modelResolution: ModelResolution{
 			RequestedEndpoint: derived.Model, ResolvedEndpoint: snapshot.EndpointID,
 			ResolvedModel: entry.Model, Provider: entry.Service, Source: snapshot.Source,
@@ -1403,6 +1416,9 @@ func (s *Service) registerPurposeRun(parent context.Context, run store.RunSessio
 
 func (s *Service) consumePurposeRun(ctx context.Context, rt *sessionRuntime, run store.RunSession,
 	messages []*schema.Message) (string, *purposeToolFailure, error) {
+	if rt.memoryEligible {
+		ctx = s.memoryRunContext(ctx, run)
+	}
 	start := time.Now()
 	defer func() {
 		if s.logger != nil {
@@ -1495,7 +1511,7 @@ func (s *Service) loadTaskContextPrelude(
 	if err == nil {
 		after = summary.CoveredThroughMessageID
 		if content := strings.TrimSpace(summary.Summary); content != "" {
-			messages = append(messages, schema.SystemMessage("Task 历史摘要（仅用于解释过去过程；当前状态以本轮结构化状态和实时资源为准）：\n\n"+content))
+			messages = append(messages, kernel.WithSummaryMemorySources(schema.SystemMessage("Task 历史摘要（仅用于解释过去过程；当前状态以本轮结构化状态和实时资源为准）：\n\n"+content), summary.MemorySources))
 		}
 	}
 	return messages, after, nil

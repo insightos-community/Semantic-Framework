@@ -156,6 +156,7 @@ func NewRouter(logger *log.Logger, authSvc *auth.Service, chatH *handlers.ChatHa
 			r.Post("/{id}/activate", projectsH.HandleActivateProject)
 			r.Get("/{id}/bindings", projectsH.HandleGetProjectBindings)
 			r.Put("/{id}/bindings", projectsH.HandleReplaceProjectBindings)
+			r.Post("/{id}/memory/pipeline", projectsH.HandleMemoryPipeline)
 			r.Get("/{id}/memory", projectsH.HandleGetMemory)
 			r.Put("/{id}/memory", projectsH.HandleSaveMemory)
 			r.Get("/{id}/conversations", projectsH.HandleListConversations)

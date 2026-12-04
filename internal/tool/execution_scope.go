@@ -78,7 +78,7 @@ type ExecutionScope struct {
 // PlanningToolAllowed 是 Planning Run 在执行层允许的公共工具清单。
 // Filesystem 的四个只读工具由 kernel policy 校验，不经过本执行器。
 func PlanningToolAllowed(name string) bool {
-	return strings.HasPrefix(name, "system.") || name == "artifact.get" ||
+	return name == "memory.search" || name == "memory.read" || strings.HasPrefix(name, "system.") || name == "artifact.get" ||
 		name == "artifact.list" || name == "map.query" || name == "interaction.ask"
 }
 
