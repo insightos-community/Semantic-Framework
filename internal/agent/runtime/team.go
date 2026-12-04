@@ -191,6 +191,7 @@ func (s *Service) buildSubAgentTools(ctx context.Context, sessionID string) ([]k
 			Safety:        subSafety,
 			MaxTurns:      def.MaxTurns,
 			ContextTokens: prof.Limits.ContextTokens,
+			TraceFullBody: s.memory != nil,
 			Store:         s.st,
 			SkillStore:    effectiveSkills,
 			WorkspaceRoot: workspaceRoot,

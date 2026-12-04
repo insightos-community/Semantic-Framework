@@ -98,6 +98,10 @@ type AgentConfig struct {
 	// nil 时使用 ContextTokens 的摘要路径。
 	BoundedContext *BoundedContextConfig
 
+	// TraceFullBody 让该 Agent 的 Trace 保存结构化完整正文。记忆启用时由
+	// Runtime 设置；false 时保持既有 16 KiB 纯文本预览。
+	TraceFullBody bool
+
 	// Store 元数据存储：非空时 Runner 为每次 Run 动态创建 TraceHandler，
 	// 使缓存的 Agent 装配不携带任何 Run/Trace 状态。
 	Store *store.Store

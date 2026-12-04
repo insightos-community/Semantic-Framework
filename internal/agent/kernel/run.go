@@ -158,7 +158,7 @@ func newRunnerTraceConfig(cfg AgentConfig) *runnerTraceConfig {
 	}
 	return &runnerTraceConfig{store: cfg.Store, logger: cfg.Logger, options: TraceOptions{
 		Agent: agentName(cfg.Name), Role: cfg.Role, Purpose: cfg.Purpose,
-		Model: cfg.ModelName, Price: cfg.Price,
+		Model: cfg.ModelName, Price: cfg.Price, FullBody: cfg.TraceFullBody,
 	}}
 }
 

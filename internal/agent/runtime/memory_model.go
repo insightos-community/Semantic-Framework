@@ -139,7 +139,7 @@ func (s *Service) prepareMemoryModel(ctx context.Context, sessionID, workflowID,
 		}
 
 	}
-	runner, err := kernel.BuildAgent(ctx, kernel.AgentConfig{Name: purpose, Role: "service", Instruction: instruction, SafetyDoc: prof.SafetyDoc, Model: kernel.WithSafeModelRetry(kernel.WithModelAttempts(model, beginMemoryCall)), ReturnDirectly: map[string]bool{"memory.submit": true}, ModelName: entry.Model, Tools: tools, MaxTurns: prof.Limits.MaxTurns, ContextTokens: prof.Limits.ContextTokens, BoundedContext: bounded, Store: s.st, Logger: s.logger, Price: entry.Price, Purpose: purpose})
+	runner, err := kernel.BuildAgent(ctx, kernel.AgentConfig{Name: purpose, Role: "service", Instruction: instruction, SafetyDoc: prof.SafetyDoc, Model: kernel.WithSafeModelRetry(kernel.WithModelAttempts(model, beginMemoryCall)), ReturnDirectly: map[string]bool{"memory.submit": true}, ModelName: entry.Model, Tools: tools, MaxTurns: prof.Limits.MaxTurns, ContextTokens: prof.Limits.ContextTokens, BoundedContext: bounded, TraceFullBody: true, Store: s.st, Logger: s.logger, Price: entry.Price, Purpose: purpose})
 	if err != nil {
 		return nil, &memoryConfigurationError{err}
 	}

@@ -164,3 +164,27 @@ func TestTraceUnboundKeepsPlainText(t *testing.T) {
 		t.Fatal("unexpected cancelled")
 	}
 }
+
+// TestTraceFullBodyFlagWithoutBinding 验证记忆启用时，未绑定版本的 Trace
+// 也保存结构化完整正文（覆盖规划/决策等不绑定记忆的 Run）。
+func TestTraceFullBodyFlagWithoutBinding(t *testing.T) {
+	st := openKernelTestStore(t)
+	h := newTestTraceHandler(st)
+	h.fullBody = true
+	ctx := h.OnStart(context.Background(), modelRunInfo(), &model.CallbackInput{
+		Messages: []*schema.Message{schema.UserMessage("决策输入")},
+	})
+	spans, err := st.QuerySpans(h.TraceID())
+	if err != nil || len(spans) != 1 {
+		t.Fatal(spans, err)
+	}
+	h.OnEnd(ctx, modelRunInfo(), &model.CallbackOutput{Message: schema.AssistantMessage("决策输出", nil)})
+	h.WaitStreams()
+	full, err := st.GetSpanIO(h.TraceID(), spans[0].ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(full.Input, `"format":"model_input"`) || !strings.Contains(full.Output, `"format":"model_output"`) {
+		t.Fatal("full-body flag did not produce structured bodies")
+	}
+}

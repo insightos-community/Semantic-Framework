@@ -47,6 +47,8 @@ type TraceOptions struct {
 	Purpose string
 	Model   string
 	Price   llm.Price
+	// FullBody 表示该 Run 的 Trace 保存结构化完整正文，而不是 16 KiB 预览。
+	FullBody bool
 }
 
 // TraceHandler 在单次 Agent Run 开始时创建，并通过 adk.WithCallbacks 动态
@@ -65,6 +67,8 @@ type TraceHandler struct {
 	// memoryBinding 是本次 Run 固定的 Project 记忆版本；nil 表示未绑定。
 	memoryBinding *store.MemoryBinding
 	bindingOnce   sync.Once
+	// fullBody 由 Runtime 按记忆是否启用设置；true 时所有 Trace 存完整正文。
+	fullBody bool
 
 	// root 在中断与 Resume 之间复用。Resume 会重新进入 Agent OnStart，但
 	// 同一 Run 只能有一个根 Span，后续进入只更新原根 Span 的结束信息。
@@ -92,7 +96,7 @@ func NewTraceHandler(st *store.Store, logger *log.Logger, opts TraceOptions) *Tr
 	handler := &TraceHandler{
 		st: st, logger: logger, traceID: traceID,
 		agent: opts.Agent, role: opts.Role, purpose: opts.Purpose,
-		model: opts.Model, price: opts.Price,
+		model: opts.Model, price: opts.Price, fullBody: opts.FullBody,
 	}
 	if st != nil {
 		if run, err := st.GetRunSessionByTraceID(traceID); err == nil {
@@ -138,7 +142,7 @@ func (h *TraceHandler) OnStart(ctx context.Context, info *callbacks.RunInfo, inp
 		state = h.startSpan(info, parent)
 	}
 	if isChatModelSpan(info) {
-		if h.resolveMemoryBinding() != nil {
+		if h.captureFull() {
 			body, err := encodeChatModelInputJSON(input)
 			if err != nil {
 				state.captureError = err.Error()
@@ -157,6 +161,12 @@ func (h *TraceHandler) OnStart(ctx context.Context, info *callbacks.RunInfo, inp
 
 // addMemoryAttributes records the Run's fixed memory version on every span, so
 // the trace itself shows which experience was in force.
+// captureFull 决定是否保存结构化完整正文：Runtime 显式开启，或该 Trace
+// 绑定了记忆版本。
+func (h *TraceHandler) captureFull() bool {
+	return h.fullBody || h.resolveMemoryBinding() != nil
+}
+
 // resolveMemoryBinding 只查询一次：handler 可能在 Run 行创建前构建，因此在
 // 首个 span 结束时再解析并缓存。nil 表示该 Trace 未绑定记忆版本。
 func (h *TraceHandler) resolveMemoryBinding() *store.MemoryBinding {
@@ -224,7 +234,7 @@ func (h *TraceHandler) OnEnd(ctx context.Context, info *callbacks.RunInfo, outpu
 func (h *TraceHandler) OnError(ctx context.Context, info *callbacks.RunInfo, err error) context.Context {
 	h.persistToolIO(ctx, info, err.Error())
 	if isChatModelSpan(info) {
-		if h.resolveMemoryBinding() != nil {
+		if h.captureFull() {
 			if state, _ := ctx.Value(spanCtxKey{}).(*spanState); state != nil {
 				state.captureError = strings.TrimSpace(state.captureError + "\n" + err.Error())
 			}
@@ -262,7 +272,7 @@ func (h *TraceHandler) WaitStreams() { h.streams.Wait() }
 func (h *TraceHandler) recordStream(ctx context.Context, info *callbacks.RunInfo,
 	output *schema.StreamReader[callbacks.CallbackOutput]) {
 	defer output.Close()
-	structured := h.resolveMemoryBinding() != nil
+	structured := h.captureFull()
 	var usage *model.TokenUsage
 	modelName := h.model
 	chunks := 0
@@ -443,7 +453,7 @@ func isChatModelSpan(info *callbacks.RunInfo) bool {
 
 // chatModelOutputBody 为绑定记忆的 Trace 生成结构化输出，其余保持纯文本。
 func (h *TraceHandler) chatModelOutputBody(output callbacks.CallbackOutput, complete bool) string {
-	if h.resolveMemoryBinding() != nil {
+	if h.captureFull() {
 		var out *model.CallbackOutput
 		if output != nil {
 			out = model.ConvCallbackOutput(output)
@@ -471,7 +481,7 @@ func (h *TraceHandler) persistChatModelIO(ctx context.Context, info *callbacks.R
 	}
 	// 只有绑定记忆版本的 Run 需要完整正文；其余 Trace 保持既有 16 KiB 预览，
 	// 避免改变公共 trace 的存储量与读取接口。
-	if h.resolveMemoryBinding() != nil {
+	if h.captureFull() {
 		if err := h.st.CaptureSpanIO(h.traceID, state.id, state.inputText, output, state.captureError); err != nil {
 			h.logger.WithError(err).Warn("写入模型输入输出失败", "trace_id", h.traceID, "span_id", state.id)
 		}
@@ -614,7 +624,7 @@ func toolCallbackText(response string, result *schema.ToolResult) string {
 
 // persistToolIO 把工具入参与返回写入 span_io，便于事后定位失败原因。
 func (h *TraceHandler) persistToolIO(ctx context.Context, info *callbacks.RunInfo, output string) {
-	if !isToolSpan(info) || h.resolveMemoryBinding() == nil {
+	if !isToolSpan(info) || !h.captureFull() {
 		return
 	}
 	state, _ := ctx.Value(spanCtxKey{}).(*spanState)

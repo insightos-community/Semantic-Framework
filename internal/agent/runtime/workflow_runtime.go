@@ -1314,7 +1314,7 @@ Plan Mode 的 Leader 本来就不会注入 robot.get、robot.run、robot.stop；
 			return nil
 		}(),
 		MaxTurns:      derived.Limits.MaxTurns,
-		ContextTokens: derived.Limits.ContextTokens, Store: s.st,
+		ContextTokens: derived.Limits.ContextTokens, TraceFullBody: s.memory != nil, Store: s.st,
 		SkillStore:    effectiveSkills,
 		WorkspaceRoot: workspaceRoot, Price: entry.Price, Purpose: runKind, Logger: s.logger,
 	})
